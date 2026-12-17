@@ -1,0 +1,330 @@
+# Independent Component Scaling – Docker Compose orchestration
+#
+# Profiles:
+#   monolith          – traditional single-process monolith
+#   component-isolated – multi-process modular monolith with independent workers
+#   microservices     – four independent services
+#   monitoring        – Prometheus + Grafana
+#   loadtest          – Locust
+#
+# Usage examples:
+#   docker compose --profile monolith up -d
+#   docker compose --profile component-isolated up -d
+#   docker compose --profile component-isolated up -d --scale ci-reporting=4
+#   docker compose --profile microservices up -d
+#   docker compose --profile monitoring up -d
+
+x-common-env: &common-env
+  DATABASE_URL: postgresql+psycopg://ics:ics_secret@postgres:5432/ics_db
+  JWT_SECRET: research-only-secret-change-in-real-deployments
+  LOG_LEVEL: INFO
+  REPORTING_BASE_ITERATIONS: "50000"
+  REPORTING_INTENSITY_FACTOR: "1.0"
+  NOTIFICATION_BASE_DELAY_MS: "20"
+
+x-app-build-context: &build-context
+  context: .
+  # dockerfile set per service
+
+services:
+  # ── Shared infrastructure ──────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ics
+      POSTGRES_PASSWORD: ics_secret
+      POSTGRES_DB: ics_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infrastructure/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ics -d ics_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  # ── Traditional Monolith ───────────────────────────────────────────────
+  monolith:
+    profiles: ["monolith"]
+    build:
+      context: .
+      dockerfile: implementations/monolith/Dockerfile
+    environment:
+      <<: *common-env
+      APP_ROLE: all
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  # ── Component-Isolated Modular Monolith ────────────────────────────────
+  # Single shared image; role selected via APP_ROLE.
+  # Scale only the reporting workers without touching others:
+  #   docker compose --profile component-isolated up -d --scale ci-reporting=6
+
+  ci-auth:
+    profiles: ["component-isolated"]
+    build:
+      context: .
+      dockerfile: implementations/component_isolated/Dockerfile
+    environment:
+      <<: *common-env
+      APP_ROLE: auth
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  ci-payments:
+    profiles: ["component-isolated"]
+    build:
+      context: .
+      dockerfile: implementations/component_isolated/Dockerfile
+    environment:
+      <<: *common-env
+      APP_ROLE: payments
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  ci-reporting:
+    profiles: ["component-isolated"]
+    build:
+      context: .
+      dockerfile: implementations/component_isolated/Dockerfile
+    environment:
+      <<: *common-env
+      APP_ROLE: reporting
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  ci-notifications:
+    profiles: ["component-isolated"]
+    build:
+      context: .
+      dockerfile: implementations/component_isolated/Dockerfile
+    environment:
+      <<: *common-env
+      APP_ROLE: notifications
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  ci-ingress:
+    profiles: ["component-isolated"]
+    image: nginx:1.27-alpine
+    ports:
+      - "8080:80"
+    volumes:
+      - ./infrastructure/docker/nginx-ci.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - ci-auth
+      - ci-payments
+      - ci-reporting
+      - ci-notifications
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 64M
+
+  # ── Microservices ──────────────────────────────────────────────────────
+  ms-auth:
+    profiles: ["microservices"]
+    build:
+      context: .
+      dockerfile: implementations/microservices/auth/Dockerfile
+    environment:
+      <<: *common-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  ms-payments:
+    profiles: ["microservices"]
+    build:
+      context: .
+      dockerfile: implementations/microservices/payments/Dockerfile
+    environment:
+      <<: *common-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  ms-reporting:
+    profiles: ["microservices"]
+    build:
+      context: .
+      dockerfile: implementations/microservices/reporting/Dockerfile
+    environment:
+      <<: *common-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  ms-notifications:
+    profiles: ["microservices"]
+    build:
+      context: .
+      dockerfile: implementations/microservices/notifications/Dockerfile
+    environment:
+      <<: *common-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  ms-ingress:
+    profiles: ["microservices"]
+    image: nginx:1.27-alpine
+    ports:
+      - "8081:80"
+    volumes:
+      - ./infrastructure/docker/nginx-ms.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - ms-auth
+      - ms-payments
+      - ms-reporting
+      - ms-notifications
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 64M
+
+  # ── Monitoring ─────────────────────────────────────────────────────────
+  prometheus:
+    profiles: ["monitoring"]
+    image: prom/prometheus:v2.54.1
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infrastructure/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.enable-lifecycle"
+
+  grafana:
+    profiles: ["monitoring"]
+    image: grafana/grafana:11.3.1
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    depends_on:
+      - prometheus
+
+  # ── Load testing ───────────────────────────────────────────────────────
+  locust:
+    profiles: ["loadtest"]
+    image: locustio/locust:2.32.4
+    ports:
+      - "8089:8089"
+    volumes:
+      - ./load-testing:/mnt/locust
+    command: -f /mnt/locust/locustfile.py --host=http://host.docker.internal:8000
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  pgdata:
